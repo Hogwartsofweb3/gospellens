@@ -1,7 +1,66 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient, type CookieOptions } from "@supabase/ssr";
 
+const AUTH_TIMEOUT_MS = 4000;
+
 export async function middleware(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
+
+  // Public & API routes — return immediately without touching Supabase
+  const isPublicRoute =
+    pathname === "/" ||
+    pathname === "/privacy-policy" ||
+    pathname === "/terms" ||
+    pathname === "/ask" ||
+    pathname === "/sitemap.xml" ||
+    pathname === "/robots.txt" ||
+    pathname.startsWith("/api/");
+
+  if (isPublicRoute) {
+    return NextResponse.next();
+  }
+
+  // Auth routes (sign-in, sign-up, etc.)
+  const isAuthRoute =
+    pathname === "/signin" ||
+    pathname === "/signup" ||
+    pathname === "/forgot-password" ||
+    pathname === "/reset-password" ||
+    pathname === "/auth/callback";
+
+  // Protected routes — require auth
+  const isProtectedRoute =
+    pathname.startsWith("/home") ||
+    pathname.startsWith("/discover") ||
+    pathname.startsWith("/search") ||
+    pathname.startsWith("/onboarding") ||
+    pathname.startsWith("/bookmarks") ||
+    pathname.startsWith("/profile") ||
+    pathname.startsWith("/ministry") ||
+    pathname.startsWith("/article") ||
+    pathname.startsWith("/video") ||
+    pathname.startsWith("/podcast") ||
+    pathname.startsWith("/audio");
+
+  if (!isAuthRoute && !isProtectedRoute) {
+    return NextResponse.next();
+  }
+
+  // Fast-path: if the browser has no Supabase session cookies at all, skip network call
+  const hasSupabaseCookie = request.cookies
+    .getAll()
+    .some((cookie) => cookie.name.startsWith("sb-"));
+
+  if (!hasSupabaseCookie) {
+    if (isProtectedRoute) {
+      const url = request.nextUrl.clone();
+      url.pathname = "/signin";
+      url.searchParams.set("redirectTo", pathname);
+      return NextResponse.redirect(url);
+    }
+    return NextResponse.next();
+  }
+
   let response = NextResponse.next({
     request: {
       headers: request.headers,
@@ -30,39 +89,18 @@ export async function middleware(request: NextRequest) {
     }
   );
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  const pathname = request.nextUrl.pathname;
-
-  // Public routes — never redirect
-  const isPublicRoute =
-    pathname === "/" ||
-    pathname === "/privacy-policy" ||
-    pathname === "/terms" ||
-    pathname.startsWith("/api/");
-
-  // Auth routes (sign-in, sign-up, etc.)
-  const isAuthRoute =
-    pathname === "/signin" ||
-    pathname === "/signup" ||
-    pathname === "/forgot-password" ||
-    pathname === "/reset-password" ||
-    pathname === "/auth/callback";
-
-  // Protected routes — require auth
-  const isProtectedRoute =
-    pathname.startsWith("/home") ||
-    pathname.startsWith("/discover") ||
-    pathname.startsWith("/search") ||
-    pathname.startsWith("/onboarding") ||
-    pathname.startsWith("/bookmarks") ||
-    pathname.startsWith("/profile") ||
-    pathname.startsWith("/ministry") ||
-    pathname.startsWith("/article") ||
-    pathname.startsWith("/video") ||
-    pathname.startsWith("/podcast");
+  let user = null;
+  try {
+    const result = await Promise.race([
+      supabase.auth.getUser(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), AUTH_TIMEOUT_MS)),
+    ]);
+    if (result && "data" in result) {
+      user = result.data.user;
+    }
+  } catch (err) {
+    console.warn("[middleware] Supabase auth check failed or timed out:", err);
+  }
 
   // Unauthenticated user hits a protected route → send to signin
   if (!user && isProtectedRoute) {
@@ -84,6 +122,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|logo\\.png|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!api|_next/static|_next/image|favicon.ico|logo\\.png|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
   ],
 };

@@ -235,6 +235,7 @@ const TYPE_COLORS: Record<string, string> = {
 function ContentPreviewSection() {
   const router = useRouter();
   const [items, setItems] = useState<PreviewItem[]>([]);
+  const [failedThumbnails, setFailedThumbnails] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     fetch("/api/content?limit=9&sort=trending")
@@ -314,12 +315,20 @@ function ContentPreviewSection() {
                   onClick={() => handleCardClick(item as PreviewItem, isBlurred)}
                 >
                   {/* Background */}
-                  {displayItems && (item as PreviewItem).thumbnail_url ? (
+                  {displayItems &&
+                  (item as PreviewItem).thumbnail_url &&
+                  !failedThumbnails[(item as PreviewItem).id] ? (
                     <Image
                       src={(item as PreviewItem).thumbnail_url!}
                       alt={(item as PreviewItem).title}
                       fill
                       className="object-cover"
+                      onError={() =>
+                        setFailedThumbnails((prev) => ({
+                          ...prev,
+                          [(item as PreviewItem).id]: true,
+                        }))
+                      }
                     />
                   ) : (
                     <div

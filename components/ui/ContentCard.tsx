@@ -78,6 +78,7 @@ export function LandscapeCard({
 }) {
   const [hovered, setHovered] = useState(false);
   const [isBookmarked, setIsBookmarked] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const router = useRouter();
   const toast = useToast();
   const badge = TYPE_BADGE[item.content_type] || TYPE_BADGE.article;
@@ -127,13 +128,14 @@ export function LandscapeCard({
     >
       {/* Thumbnail */}
       <div className="absolute inset-0 bg-elevated">
-        {item.thumbnail_url ? (
+        {item.thumbnail_url && !imgError ? (
           <Image
             src={item.thumbnail_url}
             alt={item.title}
             fill
             sizes="280px"
             className={`object-cover transition-transform duration-300 ${hovered ? "scale-105" : "scale-100"}`}
+            onError={() => setImgError(true)}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-surface to-elevated">
@@ -214,6 +216,7 @@ export function LandscapeCard({
 // ─── Square Card (160×160) for Podcasts ───────────────────────────────────
 export function SquareCard({ item }: { item: ContentItem }) {
   const [hovered, setHovered] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const router = useRouter();
   const contentUrl = getContentUrl(item);
 
@@ -234,13 +237,14 @@ export function SquareCard({ item }: { item: ContentItem }) {
         aria-label={`${item.title} — ${item.content_type}`}
       >
         <div className="absolute inset-0 bg-elevated">
-          {item.thumbnail_url ? (
+          {item.thumbnail_url && !imgError ? (
             <Image
               src={item.thumbnail_url}
               alt={item.title}
               fill
               sizes="160px"
               className={`object-cover transition-transform duration-300 ${hovered ? "scale-105" : "scale-100"}`}
+              onError={() => setImgError(true)}
             />
           ) : (
             <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-surface to-elevated">

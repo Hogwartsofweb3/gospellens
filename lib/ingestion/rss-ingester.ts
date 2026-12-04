@@ -11,6 +11,7 @@ const supabase = createClient(
 );
 
 const parser = new Parser({
+  timeout: 8000,
   customFields: {
     item: [
       ["enclosure", "enclosure"],
@@ -71,13 +72,17 @@ const ARTICLE_ALLOWED_ATTRS = {
  * Returns { content, thumbnail } where content is clean sanitized HTML
  * and thumbnail is the OpenGraph image URL (or null).
  */
-async function fetchFullArticleContent(url: string, fallbackThumbnail: string | null): Promise<{
+async function fetchFullArticleContent(
+  url: string,
+  fallbackThumbnail: string | null,
+  timeoutMs: number = 6000
+): Promise<{
   content: string | null;
   thumbnail: string | null;
 }> {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     const res = await fetch(url, {
       signal: controller.signal,
@@ -137,8 +142,14 @@ async function fetchFullArticleContent(url: string, fallbackThumbnail: string | 
   }
 }
 
-export async function runRssIngestion() {
-  console.log("Starting RSS Ingestion...");
+export interface IngestionOptions {
+  fullSync?: boolean;
+  deadlineMs?: number;
+}
+
+export async function runRssIngestion(options: IngestionOptions = {}) {
+  const { fullSync = false, deadlineMs = Date.now() + 45000 } = options;
+  console.log(`Starting RSS Ingestion (fullSync=${fullSync})...`);
 
   // Fetch all ministries with RSS feeds configured
   const { data: ministries, error } = await supabase
@@ -148,21 +159,44 @@ export async function runRssIngestion() {
 
   if (error || !ministries) {
     console.error("Failed to fetch ministries:", error);
-    return;
+    return { fetched: 0, inserted: 0, skipped: 0, errors: 1, enriched: 0 };
   }
 
   const stats = { fetched: 0, inserted: 0, skipped: 0, errors: 0, enriched: 0 };
 
   for (const ministry of ministries) {
     if (!ministry.rss_feed_urls || ministry.rss_feed_urls.length === 0) continue;
+    if (Date.now() > deadlineMs) {
+      console.warn("[RSS Ingestion] Reached time budget, stopping cleanly.");
+      break;
+    }
+
+    // Load already-ingested source_urls for this ministry so incremental runs skip old items in 0ms
+    const existingUrls = new Set<string>();
+    if (!fullSync) {
+      const { data: existingRows } = await supabase
+        .from("content")
+        .select("source_url")
+        .eq("ministry_id", ministry.id);
+      for (const row of existingRows || []) {
+        if (row.source_url) existingUrls.add(row.source_url);
+      }
+    }
+
+    let ministryHadFeedError = false;
 
     for (const feedUrl of ministry.rss_feed_urls) {
+      if (Date.now() > deadlineMs) break;
+
       try {
         console.log(`Fetching feed for ${ministry.name}: ${feedUrl}`);
         const feed = await parser.parseURL(feedUrl);
-        stats.fetched += feed.items.length;
+        const itemsToInspect = fullSync ? feed.items : feed.items.slice(0, 15);
+        stats.fetched += itemsToInspect.length;
 
-        for (const item of feed.items) {
+        const payloadsToUpsert: any[] = [];
+
+        for (const item of itemsToInspect) {
           if (!item.title || !item.link) {
             stats.skipped++;
             continue;
@@ -174,8 +208,20 @@ export async function runRssIngestion() {
             contentType = ministry.display_as === "podcast" ? "podcast" : "audio";
           }
 
+          const articleUrl = item.link!;
+          const targetSourceUrl =
+            (contentType === "podcast" || contentType === "audio") && item.enclosure?.url
+              ? item.enclosure.url
+              : articleUrl;
+
+          // Fast incremental skip for already-stored items
+          if (!fullSync && existingUrls.has(targetSourceUrl)) {
+            stats.skipped++;
+            continue;
+          }
+
           // Ligonier / New Advent specific feed-level tagging
-          let feedSpecificTags: string[] = [];
+          const feedSpecificTags: string[] = [];
           if (ministry.slug === "ligonier-ministries" && feedUrl.includes("r1ABLRDvACcJDKzb")) feedSpecificTags.push("Articles");
           if (ministry.slug === "ligonier-ministries" && feedUrl.includes("wJUVnz85sjSeAYuw")) feedSpecificTags.push("Q&A");
           if (ministry.slug === "new-advent" && feedUrl.includes("G9D8sZVL8eWQ0Mru")) feedSpecificTags.push("Church Fathers");
@@ -202,15 +248,14 @@ export async function runRssIngestion() {
             null;
 
           const durationSeconds = parseDuration(item.itunesDuration as string);
-          const articleUrl = item.link!;
 
-          // For articles: always try to fetch full content + real thumbnail from the source page
+          // For brand-new articles: enrich full readable HTML while within time budget
           let fullContent: string | null = null;
           let finalThumbnail: string | null = rssThumbnail || ministry.logo_url || null;
 
-          if (contentType === "article") {
-            await delay(800); // polite crawl delay
-            const fetched = await fetchFullArticleContent(articleUrl, finalThumbnail);
+          if (contentType === "article" && Date.now() < deadlineMs - 6000) {
+            await delay(200);
+            const fetched = await fetchFullArticleContent(articleUrl, finalThumbnail, 5000);
             if (fetched.content) {
               fullContent = fetched.content;
               stats.enriched++;
@@ -220,18 +265,14 @@ export async function runRssIngestion() {
             }
           }
 
-          // Use full content if available, fallback to RSS content
           const finalContent = fullContent || rssContent;
 
-          const payload = {
+          payloadsToUpsert.push({
             ministry_id: ministry.id,
             title: item.title,
             description: finalContent,
             content_type: contentType,
-            source_url:
-              (contentType === "podcast" || contentType === "audio") && item.enclosure?.url
-                ? item.enclosure.url
-                : articleUrl,
+            source_url: targetSourceUrl,
             thumbnail_url: finalThumbnail,
             duration_seconds: durationSeconds,
             published_at:
@@ -240,34 +281,40 @@ export async function runRssIngestion() {
                 : new Date().toISOString(),
             topic_tags: topicTags,
             content_fetched: contentType === "article" && !!fullContent,
-          };
+          });
 
-          // Upsert using source_url constraint to avoid duplicates
-          const { error: upsertError } = await supabase
-            .from("content")
-            .upsert(payload, { onConflict: "source_url", ignoreDuplicates: false });
-
-          if (upsertError) {
-            console.error(`Failed to upsert item: ${item.title}`, upsertError);
-            stats.errors++;
-          } else {
-            stats.inserted++;
-          }
+          existingUrls.add(targetSourceUrl);
         }
 
-        // Update tracking metrics
-        await supabase
-          .from("ministries")
-          .update({
-            last_ingested_at: new Date().toISOString(),
-            ingestion_error_count: 0,
-          })
-          .eq("id", ministry.id);
+        if (payloadsToUpsert.length > 0) {
+          const { error: upsertError } = await supabase
+            .from("content")
+            .upsert(payloadsToUpsert, { onConflict: "source_url", ignoreDuplicates: false });
+
+          if (upsertError) {
+            console.error(`Failed to batch upsert RSS items for ${ministry.name}:`, upsertError);
+            stats.errors += payloadsToUpsert.length;
+          } else {
+            stats.inserted += payloadsToUpsert.length;
+          }
+        }
       } catch (err) {
+        ministryHadFeedError = true;
         console.error(`Error processing feed ${feedUrl} for ${ministry.name}:`, err);
         stats.errors++;
         await supabase.rpc("increment_ingestion_error", { min_id: ministry.id });
       }
+    }
+
+    // Always update last_ingested_at so Supabase records active DB writes on every daily cron
+    if (!ministryHadFeedError) {
+      await supabase
+        .from("ministries")
+        .update({
+          last_ingested_at: new Date().toISOString(),
+          ingestion_error_count: 0,
+        })
+        .eq("id", ministry.id);
     }
   }
 
